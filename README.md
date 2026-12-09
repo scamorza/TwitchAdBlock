@@ -7,14 +7,11 @@ A userscript that blocks Twitch ads while keeping the stream at full quality.
 > version may still show some issues, currently under analysis, and some behaviour that differs
 > from before:
 >
-> - **Some prerolls may not be blocked cleanly.** The stream freezes for the length of the ad and
->   resumes on its own when it ends.
-> - **On 1440p channels, ads play out at 1080p.** This is intended: the player returns to full
->   quality on its own when the break ends.
-> - **Twitch itself buffers around ad transitions**, as in previous versions: some stalling is not
->   caused by the script.
-> - **Twitch changes its player regularly**, as in previous versions, so the script may break
->   again. Updates follow when it does.
+> - **On 1440p channels, the stream plays at 1080p while an ad break is running.** This is
+>   intended: the player returns to full quality on its own when the break ends.
+> - **Twitch itself buffers around ad transitions**: some stalling is not caused by the script.
+> - **Twitch changes its player regularly**, so the script may break again. Updates follow when it
+>   does.
 
 Based on `vaft` from [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions),
 since rewritten around the same core idea.
