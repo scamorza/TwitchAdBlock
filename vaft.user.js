@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAd (vaft)
 // @namespace    https://github.com/scamorza/TwitchAdBlock
-// @version      2.3.0
+// @version      2.3.1
 // @description  Twitch ad blocking
 // @updateURL    https://github.com/scamorza/TwitchAdBlock/raw/master/vaft.user.js
 // @downloadURL  https://github.com/scamorza/TwitchAdBlock/raw/master/vaft.user.js
@@ -51,9 +51,10 @@
 
     const Config = {
         // -- ad blocking ---------------------------------------------------------------------
-        // Tried in order. mobile_feed (as android) and popout carry full quality, autoplay is capped
-        // at 640x360. None is ad-free by itself: what keeps them clean is reading them only in a break.
-        BackupPlayerTypes: ['mobile_feed', 'popout', 'autoplay'],
+        // Tried in order; 'type/platform' asks for a type on an explicit platform. site on ps4/ps5,
+        // mobile_feed (as android) and popout carry full quality, autoplay is capped at 640x360.
+        // None is ad-free by itself: what keeps them clean is reading them only in a break.
+        BackupPlayerTypes: ['site/ps4', 'site/ps5', 'mobile_feed', 'popout', 'autoplay'],
         // Every segment the player fetches passes our worker hook, and we know the number we gave
         // it: any request that is not (last + 1) is a splice we caused.
         TraceContinuity: true,
@@ -1716,10 +1717,17 @@ var TOKEN_QUERY = 'query PlaybackAccessToken($login: String!, $isLive: Boolean!,
 // Player types that belong to a mobile client and are asked for with its platform.
 var PLATFORM_MOBILE = { autoplay: 1, mobile_feed: 1 };
 
+// 'type/platform' asks for a type on an explicit platform.
+function backupPlatform(playerType) {
+    var slash = playerType.indexOf('/');
+    if (slash > 0) { return playerType.slice(slash + 1); }
+    return PLATFORM_MOBILE[playerType] ? 'android' : 'web';
+}
+
 function requestAccessToken(channel, playerType) {
     var variables = {
         isLive: true, login: channel, isVod: false, vodID: '',
-        playerType: playerType, platform: PLATFORM_MOBILE[playerType] ? 'android' : 'web'
+        playerType: playerType.split('/')[0], platform: backupPlatform(playerType)
     };
     var body = { operationName: 'PlaybackAccessToken', variables: variables };
     if (CONFIG.tokenMode === 'persisted') {
@@ -1747,8 +1755,9 @@ function requestAccessToken(channel, playerType) {
     });
 }
 
-function buildUsherUrl(stream, token) {
+function buildUsherUrl(stream, token, platform) {
     var url = new URL(stream.usherBase);
+    if (platform) { url.searchParams.set('platform', platform); }
     url.searchParams.set('sig', token.signature);
     url.searchParams.set('token', token.value);
     url.searchParams.set('play_session_id', randomHex(32));
@@ -1874,7 +1883,10 @@ function fetchBackupMaster(stream, playerType, realFetch) {
     }
     if (stream.backupPending[playerType]) { return stream.backupPending[playerType]; }
     var pending = requestAccessToken(stream.channel, playerType)
-        .then(function (token) { return realFetch(buildUsherUrl(stream, token)); })
+        .then(function (token) {
+            var platform = playerType.indexOf('/') > 0 ? backupPlatform(playerType) : null;
+            return realFetch(buildUsherUrl(stream, token, platform));
+        })
         .then(function (response) {
             if (response.status !== 200) { throw new Error('usher returned ' + response.status); }
             return response.text();
