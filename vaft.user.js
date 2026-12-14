@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAd (vaft)
 // @namespace    https://github.com/scamorza/TwitchAdBlock
-// @version      2.3.1
+// @version      2.3.2
 // @description  Twitch ad blocking
 // @updateURL    https://github.com/scamorza/TwitchAdBlock/raw/master/vaft.user.js
 // @downloadURL  https://github.com/scamorza/TwitchAdBlock/raw/master/vaft.user.js
@@ -9,7 +9,12 @@
 // @match        *://*.twitch.tv/*
 // @run-at       document-start
 // @inject-into  page
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @grant        GM.xmlHttpRequest
+// @grant        GM_info
+// @grant        unsafeWindow
+// @connect      twitch.tv
+// @connect      ttvnw.net
 // ==/UserScript==
 
 // Same core trick as vaft: when a playlist carries ad markers, refetch the channel under a
@@ -17,7 +22,8 @@
 //
 // Logs under [VAFT2].
 
-(function () {
+// Runs in the page. backupRequest, when given, sends the backup lane's requests outside the page.
+function vaftMain(backupRequest, scriptVersion) {
     'use strict';
 
     // @match covers every *.twitch.tv frame, including hidden auth/ads ones. frameElement is no
@@ -51,10 +57,9 @@
 
     const Config = {
         // -- ad blocking ---------------------------------------------------------------------
-        // Tried in order; 'type/platform' asks for a type on an explicit platform. site on ps4/ps5,
-        // mobile_feed (as android) and popout carry full quality, autoplay is capped at 640x360.
-        // None is ad-free by itself: what keeps them clean is reading them only in a break.
-        BackupPlayerTypes: ['site/ps4', 'site/ps5', 'mobile_feed', 'popout', 'autoplay'],
+        // Tried in order; 'type/platform' asks for a type on an explicit platform. mobile_feed is
+        // asked as android and, signed out, reaches 1080p avc.
+        BackupPlayerTypes: ['mobile_feed'],
         // Every segment the player fetches passes our worker hook, and we know the number we gave
         // it: any request that is not (last + 1) is a splice we caused.
         TraceContinuity: true,
@@ -121,7 +126,7 @@
     };
 
     const LEVELS = { debug: 10, info: 20, warn: 30, off: 99 };
-    const VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) || 'dev';
+    const VERSION = scriptVersion || 'dev';
     const seenOnce = new Map();
 
     function log(level, message) {
@@ -1393,7 +1398,13 @@
         authorization: undefined
     };
 
+    log('info', backupRequest ? 'backup requests go through GM_xmlhttpRequest'
+        : 'GM_xmlhttpRequest is not available -- backup requests use the page\'s fetch');
+
     async function performWorkerFetch(request) {
+        if (backupRequest) {
+            return backupRequest(request);
+        }
         try {
             const response = await window.__vaft2RealFetch(request.url, request.options);
             return {
@@ -1622,8 +1633,6 @@
 var CONFIG = VAFT2_INIT.config;
 var GQLState = VAFT2_INIT.gql;
 
-// Overrides stream.currentVariant when choosing a backup rendition: right after a codec step-down
-// that is the bottom of the ladder, and a backup swap leaves no ladder to climb back up.
 var streamsByChannel = Object.create(null);
 var streamsByPlaylistUrl = Object.create(null);
 var adSegments = new Map();
@@ -1633,7 +1642,6 @@ var lastReloadAt = 0;
 // visit can leave and come back, and the answer belongs to the channel it was asked about.
 var standBack = Object.create(null);
 var onceMessages = new Map();
-var workerRealFetch = null;
 
 // Zero bytes: we never learn the SourceBuffer's codec, and an avc1 frame is fatal on hevc (Error
 // #3000). MSE treats an empty append as a no-op and the player still gets its 200.
@@ -1685,25 +1693,21 @@ function writeServerTime(text, serverTime) {
     return text.replace(/(SERVER-TIME=")[0-9.]+"/, 'SERVER-TIME="' + serverTime + '"');
 }
 
-function randomHex(n) {
-    var out = '';
-    for (var i = 0; i < n; i++) { out += Math.floor(Math.random() * 16).toString(16); }
-    return out;
-}
-
-// The backup asks as a viewer of its own: tied to the page's identity it gets that viewer's opening ad.
-var BACKUP_DEVICE_ID = randomHex(32);
-
-function gqlRequest(body) {
-    var headers = { 'Client-ID': GQLState.clientId, 'X-Device-Id': BACKUP_DEVICE_ID };
+// Every backup request is made by the page, which sends it as a viewer of its own.
+function pageFetch(url, options) {
     return new Promise(function (resolve, reject) {
         var id = Math.random().toString(36).substring(2, 15);
         pendingFetches.set(id, { resolve: resolve, reject: reject });
         self.postMessage({
             key: 'FetchRequest',
-            value: { id: id, url: 'https://gql.twitch.tv/gql', options: { method: 'POST', body: JSON.stringify(body), headers: headers } }
+            value: { id: id, url: url, options: options }
         });
     });
+}
+
+function gqlRequest(body) {
+    return pageFetch('https://gql.twitch.tv/gql',
+        { method: 'POST', body: JSON.stringify(body), headers: { 'Client-ID': GQLState.clientId } });
 }
 
 // An optimisation: Twitch's own client sends the full document, so a refusal just switches
@@ -1756,12 +1760,12 @@ function requestAccessToken(channel, playerType) {
 }
 
 function buildUsherUrl(stream, token, platform) {
-    var url = new URL(stream.usherBase);
+    var base = new URL(stream.usherBase);
+    var url = new URL(base.origin + base.pathname);
+    url.searchParams.set('allow_source', 'true');
     if (platform) { url.searchParams.set('platform', platform); }
     url.searchParams.set('sig', token.signature);
     url.searchParams.set('token', token.value);
-    url.searchParams.set('play_session_id', randomHex(32));
-    url.searchParams.set('p', String(Math.floor(Math.random() * 9999999)));
     return url.href;
 }
 
@@ -1877,15 +1881,14 @@ var BACKUP_RECOVER_LIMIT = 3;
 // Unread sessions are renewed too, so the one read at a break is never an old one.
 var BACKUP_SESSION_MAX_AGE_MS = 600000;
 
-function fetchBackupMaster(stream, playerType, realFetch) {
+function fetchBackupMaster(stream, playerType) {
     if (stream.backupMasters[playerType]) {
         return Promise.resolve(stream.backupMasters[playerType]);
     }
     if (stream.backupPending[playerType]) { return stream.backupPending[playerType]; }
     var pending = requestAccessToken(stream.channel, playerType)
         .then(function (token) {
-            var platform = playerType.indexOf('/') > 0 ? backupPlatform(playerType) : null;
-            return realFetch(buildUsherUrl(stream, token, platform));
+            return pageFetch(buildUsherUrl(stream, token, backupPlatform(playerType)), {});
         })
         .then(function (response) {
             if (response.status !== 200) { throw new Error('usher returned ' + response.status); }
@@ -1913,20 +1916,20 @@ function dropBackupSession(stream, playerType) {
 }
 
 // Outside a break: drops every spent or aged session and keeps a fresh, unread one ready.
-function refreshBackupSession(stream, realFetch) {
+function refreshBackupSession(stream) {
     var now = Date.now();
     for (var pt in stream.backupMasters) {
         if (stream.backupUsed[pt] || now - stream.backupOpenedAt[pt] > BACKUP_SESSION_MAX_AGE_MS) {
             dropBackupSession(stream, pt);
         }
     }
-    if (!realFetch || !CONFIG.backupPlayerTypes.length || standBack[stream.channel]) { return; }
-    fetchBackupMaster(stream, CONFIG.backupPlayerTypes[0], realFetch).catch(function () {});
+    if (!CONFIG.backupPlayerTypes.length || standBack[stream.channel]) { return; }
+    fetchBackupMaster(stream, CONFIG.backupPlayerTypes[0]).catch(function () {});
 }
 
 function workerSleep(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
 
-function onMasterPlaylist(url, text, realFetch) {
+function onMasterPlaylist(url, text) {
     var match = new URL(url).pathname.match(/([^\\/]+)(?=\\.\\w+$)/);
     if (!match) {
         wlog('warn', 'could not read a channel name from ' + url);
@@ -1961,8 +1964,8 @@ function onMasterPlaylist(url, text, realFetch) {
     }
     // Warm the token and backup master before the first media playlist: a preroll lands on an empty
     // ledger and would have nothing to serve.
-    if (realFetch && CONFIG.backupPlayerTypes.length && !standBack[channel]) {
-        fetchBackupMaster(stream, CONFIG.backupPlayerTypes[0], realFetch)
+    if (CONFIG.backupPlayerTypes.length && !standBack[channel]) {
+        fetchBackupMaster(stream, CONFIG.backupPlayerTypes[0])
             .catch(function () {});
     }
     return text;
@@ -2290,7 +2293,7 @@ function laneWanted(stream) {
     return stream.adActive || (stream.adEndedAt > 0 && Date.now() - stream.adEndedAt < LANE_EXIT_TAIL_MS);
 }
 
-function laneFor(stream, url, realFetch) {
+function laneFor(stream, url) {
     if (!stream.lanes) { stream.lanes = {}; }
     var lane = stream.lanes[url];
     if (!lane) {
@@ -2301,13 +2304,13 @@ function laneFor(stream, url, realFetch) {
     }
     lane.seen = Date.now();
     // Only inside a break or its exit tail. A no-op while still polling.
-    if (laneWanted(stream)) { laneOpenBackup(stream, url, lane, realFetch); }
+    if (laneWanted(stream)) { laneOpenBackup(stream, url, lane); }
     return lane;
 }
 
 // Resolves the backup variant for this rendition and polls it while the page asks for it.
 // pickVariant enforces the codec family.
-function laneOpenBackup(stream, url, lane, realFetch) {
+function laneOpenBackup(stream, url, lane) {
     if (lane.polling || Date.now() < lane.coldUntil) { return; }
     lane.polling = true;
     var types = CONFIG.backupPlayerTypes.slice();
@@ -2326,7 +2329,7 @@ function laneOpenBackup(stream, url, lane, realFetch) {
             return;
         }
         var playerType = types.shift();
-        fetchBackupMaster(stream, playerType, realFetch)
+        fetchBackupMaster(stream, playerType)
             .then(function (masterText) {
                 var candidates = pickVariant(masterText, want);
                 if (!candidates || !candidates.length) {
@@ -2354,7 +2357,7 @@ function laneOpenBackup(stream, url, lane, realFetch) {
     function poll() {
         if (Date.now() - lane.seen > LANE_HOT_MS || !laneWanted(stream)) { lane.polling = false; return; }
         stream.backupUsed[lane.playerType] = true;
-        realFetch(lane.backupUrl)
+        pageFetch(lane.backupUrl, {})
             .then(function (r) { return r.status === 200 ? r.text() : null; })
             .then(function (t) {
                 if (t && hasAdMarkers(t)) { return laneRecover(); }
@@ -2379,7 +2382,7 @@ function laneOpenBackup(stream, url, lane, realFetch) {
                 }
                 lane.reminted++;
                 wlog('warn', 'backup lane stopped answering -- re-minting the master');
-                laneOpenBackup(stream, url, lane, realFetch);
+                laneOpenBackup(stream, url, lane);
                 return false;
             })
             .catch(function () { return true; })
@@ -2411,7 +2414,7 @@ function laneOpenBackup(stream, url, lane, realFetch) {
                 stream.backupRecovered + '/' + BACKUP_RECOVER_LIMIT + ')');
             dropBackupSession(stream, lane.playerType);
         }
-        laneOpenBackup(stream, url, lane, realFetch);
+        laneOpenBackup(stream, url, lane);
         return false;
     }
 
@@ -2489,7 +2492,7 @@ function traceRequested(url) {
         wall: Math.round((now - last.at) / 100) / 10 });
 }
 
-function onMediaPlaylist(url, text, realFetch) {
+function onMediaPlaylist(url, text) {
     var stream = streamsByPlaylistUrl[url];
     if (!stream) { return Promise.resolve(text); }
     if (standBack[stream.channel]) {
@@ -2514,9 +2517,9 @@ function onMediaPlaylist(url, text, realFetch) {
         self.postMessage({ key: 'AdStarted', channel: stream.channel,
             isMidroll: text.indexOf('"MIDROLL"') >= 0 || text.indexOf('"midroll"') >= 0 });
     }
-    if (!laneWanted(stream)) { refreshBackupSession(stream, realFetch); }
+    if (!laneWanted(stream)) { refreshBackupSession(stream); }
 
-    var lane = laneFor(stream, url, realFetch);
+    var lane = laneFor(stream, url);
     ledgerAbsorb(lane.ledger, parsePlaylist(text), 'main');
 
     // Preferring 'main' keeps ordinary playback on the page's own session; the backup only fills
@@ -2620,9 +2623,6 @@ function laneServe(stream, lane, text, stitched, budget) {
 
 function installFetchHook() {
     var realFetch = self.fetch;
-    // Kept outside this closure: the backup lane fetches from the message listener, off the
-    // fetch-hook call path entirely, and still needs the unhooked fetch.
-    workerRealFetch = realFetch;
     self.fetch = function (input, options) {
         if (typeof input !== 'string') {
             return realFetch.apply(this, arguments);
@@ -2647,7 +2647,7 @@ function installFetchHook() {
                 if (response.status !== 200) { return response; }
                 return response.text().then(function (text) {
                     var serverTime = readServerTime(text);
-                    var out = onMasterPlaylist(url, text, realFetch);
+                    var out = onMasterPlaylist(url, text);
                     return new Response(writeServerTime(out, serverTime), { status: 200 });
                 });
             });
@@ -2657,7 +2657,7 @@ function installFetchHook() {
             return realFetch(url, options).then(function (response) {
                 if (response.status !== 200) { return response; }
                 return response.text()
-                    .then(function (text) { return onMediaPlaylist(url, text, realFetch); })
+                    .then(function (text) { return onMediaPlaylist(url, text); })
                     .then(function (out) { traceServed(url, out); return new Response(out, { status: 200 }); });
             });
         }
@@ -2999,4 +2999,64 @@ installFetchHook();
     // not hide the one line that says how to lower it again.
     window.vaft2.help();
 
+}
+
+// The userscript manager's side. Twitch stitches its ads only into requests that look like a
+// browser's: the backup lane's requests go out through GM_xmlhttpRequest with a non-browser
+// User-Agent and no cookies.
+(function () {
+    'use strict';
+    const BACKUP_USER_AGENT = 'node';
+    const gm = (typeof GM_xmlhttpRequest === 'function') ? GM_xmlhttpRequest
+        : (typeof GM !== 'undefined' && GM && typeof GM.xmlHttpRequest === 'function') ? GM.xmlHttpRequest : null;
+    const version = (typeof GM_info !== 'undefined' && GM_info && GM_info.script && GM_info.script.version) || '';
+
+    function send(request, done) {
+        const options = request.options || {};
+        gm({
+            method: options.method || 'GET',
+            url: request.url,
+            headers: Object.assign({}, options.headers, { 'User-Agent': BACKUP_USER_AGENT }),
+            data: options.body,
+            anonymous: true,
+            responseType: 'text',
+            onload: (r) => done({ id: request.id, status: r.status, statusText: r.statusText || '', headers: {}, body: r.responseText }),
+            onerror: () => done({ id: request.id, error: 'GM_xmlhttpRequest failed' }),
+            ontimeout: () => done({ id: request.id, error: 'GM_xmlhttpRequest timed out' })
+        });
+    }
+
+    const isolated = typeof unsafeWindow !== 'undefined' && unsafeWindow !== window;
+    if (!isolated) {
+        vaftMain(gm ? (request) => new Promise((resolve) => send(request, resolve)) : null, version);
+        return;
+    }
+
+    // Isolated world: the page side is injected as a script and reaches GM through DOM events.
+    const channel = 'vaft2-' + Math.random().toString(36).slice(2);
+    if (gm) {
+        document.addEventListener(channel + '-req', (e) => {
+            send(JSON.parse(e.detail), (answer) => {
+                document.dispatchEvent(new CustomEvent(channel + '-res', { detail: JSON.stringify(answer) }));
+            });
+        });
+    }
+    const pageBridge = gm ? `(function () {
+        var pending = new Map();
+        document.addEventListener('${channel}-res', function (e) {
+            var answer = JSON.parse(e.detail);
+            var resolve = pending.get(answer.id);
+            if (resolve) { pending.delete(answer.id); resolve(answer); }
+        });
+        return function (request) {
+            return new Promise(function (resolve) {
+                pending.set(request.id, resolve);
+                document.dispatchEvent(new CustomEvent('${channel}-req', { detail: JSON.stringify(request) }));
+            });
+        };
+    })()` : 'null';
+    const script = document.createElement('script');
+    script.textContent = '(' + vaftMain + ')(' + pageBridge + ', ' + JSON.stringify(version) + ');';
+    (document.head || document.documentElement).appendChild(script);
+    script.remove();
 })();
