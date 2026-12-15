@@ -8,7 +8,8 @@ A userscript that blocks Twitch ads while keeping the stream at full quality.
 > from before:
 >
 > - **On 1440p channels, the stream plays at 1080p while an ad break is running.** This is
->   intended: the player returns to full quality on its own when the break ends.
+>   intended: the player returns to full quality on its own when the break ends, about 30 seconds
+>   after the ad leaves the screen, once no ad segment is left in the playlist.
 > - **Twitch itself buffers around ad transitions**: some stalling is not caused by the script.
 > - **Twitch changes its player regularly**, so the script may break again. Updates follow when it
 >   does.
@@ -76,6 +77,9 @@ are overwritten by updates.
 - `BackupPlayerTypes`: player types the backup stream is requested as, in order.
 - `HideVisibility`: reports the page as visible, so Twitch does not lower quality in background
   tabs.
+- `PinHighestQuality`: starts the player at the highest quality, over Twitch's own Auto setting.
+  `vaft2.quality(false)` turns it off and keeps it across updates, `vaft2.quality(null)` restores
+  the default; it applies from the next page load.
 - `LogLevel`: `info` by default; `vaft2.setLogLevel('debug')` changes it for the session.
 
 `vaft2.help()` lists every console command. `vaft2.status()` prints the current state, useful when
