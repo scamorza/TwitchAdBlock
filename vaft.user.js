@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAd (vaft)
 // @namespace    https://github.com/scamorza/TwitchAdBlock
-// @version      2.3.2
+// @version      2.3.3
 // @description  Twitch ad blocking
 // @updateURL    https://github.com/scamorza/TwitchAdBlock/raw/master/vaft.user.js
 // @downloadURL  https://github.com/scamorza/TwitchAdBlock/raw/master/vaft.user.js
@@ -92,7 +92,7 @@ function vaftMain(backupRequest, scriptVersion) {
 
         // -- quality -------------------------------------------------------------------------
         // Twitch's own 'video-quality-highest-available'. Does not stop the background downscale:
-        // HideVisibility does.
+        // HideVisibility does. Kept across updates through window.vaft2.quality().
         PinHighestQuality: true,
 
         // -- recovery ------------------------------------------------------------------------
@@ -156,6 +156,10 @@ function vaftMain(backupRequest, scriptVersion) {
 
     const State = {
         adActive: false,
+        // The newest segment is live again while the break's segments are still in the window.
+        adHeadLive: false,
+        // The break's exit line and trace have gone out, at the screen's handover or at the close.
+        exitReported: false,
         adIsMidroll: false,
         activeBackupPlayerType: null,
         lastBackupFailure: null,
@@ -173,6 +177,35 @@ function vaftMain(backupRequest, scriptVersion) {
     // option is off leaves the setting applied to a browser that no longer asks for it.
     const QUALITY_KEY = 'video-quality-highest-available';
     const QUALITY_STAMP_KEY = 's-qs-ts';
+
+    // Kept across updates like the banner settings: the script file is replaced by every update.
+    const QUALITY_PREF_KEY = 'vaft2-quality';
+    const PIN_DEFAULT = Config.PinHighestQuality;
+
+    function loadQualityPref() {
+        try {
+            const stored = JSON.parse(localStorage.getItem(QUALITY_PREF_KEY) || 'null');
+            if (stored && typeof stored.PinHighestQuality === 'boolean') {
+                Config.PinHighestQuality = stored.PinHighestQuality;
+            }
+        } catch (err) {
+            log('debug', 'unreadable quality setting, staying on the default: ' + err);
+        }
+    }
+
+    // Stored only while it differs from the default, as the banner settings are.
+    function saveQualityPref() {
+        try {
+            if (Config.PinHighestQuality !== PIN_DEFAULT) {
+                localStorage.setItem(QUALITY_PREF_KEY,
+                    JSON.stringify({ PinHighestQuality: Config.PinHighestQuality }));
+            } else {
+                localStorage.removeItem(QUALITY_PREF_KEY);
+            }
+        } catch (err) {
+            log('debug', 'could not store the quality setting: ' + err);
+        }
+    }
 
     function applyQualityPreference(enabled) {
         try {
@@ -545,11 +578,17 @@ function vaftMain(backupRequest, scriptVersion) {
                      clearMs: 0, prevAt: null, prevCt: null, prevEl: null, frozen: 0, inStall: false,
                      aheadAtFreeze: null, latAtFreeze: null, lastStallAt: null };
 
-    // Live latency asked of the player: the facade exposes getLiveLatency.
+    // A break whose segments are still in the window but no longer on screen counts as over.
+    function adOnScreen() {
+        return State.adActive && !State.adHeadLive;
+    }
+
+    // Live latency asked of the player: the facade exposes getLiveLatency. A player that has just
+    // loaded answers 0 before it has measured anything, so 0 counts as unread.
     function readLiveLatency() {
         try {
             const v = getPlayer()?.player?.getLiveLatency?.();
-            return (typeof v === 'number' && isFinite(v)) ? v : null;
+            return (typeof v === 'number' && isFinite(v) && v > 0) ? v : null;
         } catch (err) {
             return null;
         }
@@ -581,7 +620,7 @@ function vaftMain(backupRequest, scriptVersion) {
                     Stalls.frozen = 0; Stalls.inStall = false; return;
                 }
                 const nearExit = Stalls.lastExitAt !== null && (now - Stalls.lastExitAt) <= STALL_WINDOW_MS;
-                if (!State.adActive && !nearExit) { Stalls.clearMs += gap; }
+                if (!adOnScreen() && !nearExit) { Stalls.clearMs += gap; }
                 if (el.currentTime - prevCt > 0.05) { Stalls.frozen = 0; Stalls.inStall = false; return; }
                 // Two frozen samples in a row, since one at 500ms can be a long frame; counted once
                 // per stall.
@@ -598,7 +637,7 @@ function vaftMain(backupRequest, scriptVersion) {
                 Stalls.inStall = true;
                 Stalls.seen++;
                 let where;
-                if (State.adActive) { Stalls.during++; where = 'during a break'; }
+                if (adOnScreen()) { Stalls.during++; where = 'during a break'; }
                 else if (nearExit) {
                     Stalls.nearExit++;
                     where = ((now - Stalls.lastExitAt) / 1000).toFixed(1) + 's after a break exit';
@@ -638,7 +677,7 @@ function vaftMain(backupRequest, scriptVersion) {
             const el = document.getElementsByTagName('video')[0] || null;
             if (Navigation.channel !== ch0) { return 'the channel changed'; }
             if (el !== el0) { return 'the player replaced its video element'; }
-            if (State.adActive) { return 'another ad started'; }
+            if (adOnScreen()) { return 'another ad started'; }
             return null;
         };
         const sign = n => (n >= 0 ? '+' : '') + n.toFixed(3) + 's';
@@ -732,26 +771,32 @@ function vaftMain(backupRequest, scriptVersion) {
     const RELOAD_COOLDOWN_MS = 90000;
     let lastReloadAt = 0;
 
+    // True when it acted: a reload, or the pause/play that stands in for one.
     function reloadPlayer() {
         const found = ensurePlayerWired();
         if (!found) {
             log('warn', 'asked to reload but the player could not be found');
-            return;
+            return false;
         }
         // Never act on a pause the user made -- unless the media is gone, in which case there is
         // no user pause to respect.
         if ((found.player.isPaused?.() || found.player.core?.paused) && !mediaIsTornDown()) {
             log('debug', 'skipping reload, the player is paused');
-            return;
+            return false;
         }
         const sinceLast = Date.now() - lastReloadAt;
         if (lastReloadAt && sinceLast < RELOAD_COOLDOWN_MS) {
+            // A torn-down player has nothing to pause: it waits for the next reload instead.
+            if (mediaIsTornDown()) {
+                logOnce('reload-wait', 'debug', 'player still gone -- waiting for the next reload');
+                return false;
+            }
             // Repeating a reload that settled nothing is what turns a mitigation into a loop.
             log('warn', 'second reload requested ' + Math.round(sinceLast / 1000) + 's after the last one' +
                 ' -- using pause/play instead, the reload is not settling the break');
-            pauseResumePlayer();
-            return;
+            return pauseResumePlayer();
         }
+        clearOnce('reload-wait');
         lastReloadAt = Date.now();
         State.counters.reloads++;
         log('info', 'reloading the player');
@@ -763,29 +808,31 @@ function vaftMain(backupRequest, scriptVersion) {
             playerCache = null;
         } catch (err) {
             log('warn', 'setSrc failed: ' + err);
-            return;
+            return false;
         }
         postToWorkers({ key: 'PlayerReloaded' });
         playPlayer(found.player, 'reload');
         verifyResumed(true);
+        return true;
     }
 
     function pauseResumePlayer() {
         const found = ensurePlayerWired();
         if (!found || found.player.isPaused?.() || found.player.core?.paused) {
-            return;
+            return false;
         }
         try {
             found.player.pause();
         } catch (err) {
             log('warn', 'pause failed: ' + err);
-            return;
+            return false;
         }
         playPlayer(found.player, 'pause/play');
         verifyResumed(true);
+        return true;
     }
 
-    // Off by default: player-core recovers shallow underruns but never retries a player gone
+    // Player-core recovers shallow underruns but never retries a player gone
     // outright. Held before acting: an ordinary load shows the same signature for a second or two.
     const DEAD_PLAYER_SECONDS = 12;
 
@@ -825,8 +872,7 @@ function vaftMain(backupRequest, scriptVersion) {
                         '; reloading it');
                 }
                 deadSince = Date.now();
-                State.counters.recoveries++;
-                reloadPlayer();
+                if (reloadPlayer()) { State.counters.recoveries++; }
             } catch (err) {
                 log('debug', 'dead-player watch error: ' + err);
             }
@@ -952,7 +998,63 @@ function vaftMain(backupRequest, scriptVersion) {
             glyph.style.width = side + 'px';
             glyph.style.height = side + 'px';
         }
-        overlay.style.display = State.adActive ? 'block' : 'none';
+        overlay.style.display = State.adActive && !State.adHeadLive ? 'block' : 'none';
+    }
+
+    // The head is live before the screen is: the backup already buffered plays out first, so the
+    // banner goes off when playback passes the end of that buffer.
+    let headLiveWait = null;
+
+    function cancelHeadLiveWait() {
+        if (headLiveWait) {
+            clearInterval(headLiveWait);
+            headLiveWait = null;
+        }
+    }
+
+    // Once per break: at the screen's handover, or at the close when there was none.
+    function reportBreakFinished() {
+        if (State.exitReported) {
+            return;
+        }
+        State.exitReported = true;
+        log('info', 'ad break finished -- watched at ' + describePlayback());
+        if (Config.TraceContinuity) {
+            // Read at the handover, so a latency step can be placed in the break or in the swap.
+            State.latencyAtHandover = readLiveLatency();
+            Stalls.exits++;
+            Stalls.lastExitAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+            reportExitBuffer();
+        }
+    }
+
+    function bannerOffAfterBuffer() {
+        cancelHeadLiveWait();
+        const sample = readBufferedRanges();
+        const until = sample && sample.tail !== null ? sample.tail : null;
+        const done = () => {
+            cancelHeadLiveWait();
+            State.adHeadLive = true;
+            log('info', 'live stream on screen again -- banner off');
+            updateBanner();
+            reportBreakFinished();
+        };
+        if (until === null || sample.at >= until) {
+            done();
+            return;
+        }
+        // Polled rather than timed, so a stall holds it; capped, so a replaced <video> cannot.
+        const deadline = Date.now() + (until - sample.at) * 1000 + 5000;
+        headLiveWait = setInterval(() => {
+            if (!State.adActive) {
+                cancelHeadLiveWait();
+                return;
+            }
+            const video = document.getElementsByTagName('video')[0];
+            if (!video || video.currentTime >= until || Date.now() > deadline) {
+                done();
+            }
+        }, 250);
     }
 
     // Switching channel replaces the stream without a reload, and the playlist that would report
@@ -993,8 +1095,12 @@ function vaftMain(backupRequest, scriptVersion) {
 
     function resetForChannelChange(previous, next, how) {
         const carried = State.adActive;
+        const afterAd = State.adHeadLive;
         Navigation.left = previous;
+        cancelHeadLiveWait();
         State.adActive = false;
+        State.adHeadLive = false;
+        State.exitReported = false;
         State.adIsMidroll = false;
         State.activeBackupPlayerType = null;
         State.playerAdEvent = null;
@@ -1030,7 +1136,8 @@ function vaftMain(backupRequest, scriptVersion) {
 
         // No pause/play and no reload: Twitch is already rebuilding the stream.
         if (carried) {
-            log('info', 'left the channel mid-break -- state cleared');
+            log('info', afterAd ? 'left the channel after the ad, before the break was closed -- state cleared'
+                : 'left the channel mid-break -- state cleared');
         } else {
             log('debug', 'channel changed (nothing carried) via ' + how);
         }
@@ -1763,6 +1870,8 @@ function buildUsherUrl(stream, token, platform) {
     var base = new URL(stream.usherBase);
     var url = new URL(base.origin + base.pathname);
     url.searchParams.set('allow_source', 'true');
+    // Carries the prefetch hints the player times its low-latency buffer on.
+    url.searchParams.set('fast_bread', 'true');
     if (platform) { url.searchParams.set('platform', platform); }
     url.searchParams.set('sig', token.signature);
     url.searchParams.set('token', token.value);
@@ -1839,6 +1948,16 @@ var AD_SIGNIFIER = 'stitched';
 
 function hasAdMarkers(text) {
     return text.indexOf(AD_SIGNIFIER) >= 0;
+}
+
+// Whether the newest segment is live content: the break is over on screen well before its
+// segments leave the window.
+function headIsLive(text) {
+    var i = text.lastIndexOf('#EXTINF');
+    if (i < 0) { return false; }
+    var end = text.indexOf('\\n', i);
+    var line = text.slice(i, end < 0 ? text.length : end).replace('\\r', '');
+    return line.slice(-5) === ',live';
 }
 
 // Removes ad segments, the low-latency prefetch hints while an ad is running, and the DATERANGEs
@@ -1940,7 +2059,7 @@ function onMasterPlaylist(url, text) {
     if (!stream) {
         stream = streamsByChannel[channel] = {
             channel: channel, usherBase: null, variants: Object.create(null), currentVariant: null,
-            adActive: false,
+            adActive: false, adHead: null,
             backupMasters: Object.create(null), backupOpenedAt: Object.create(null),
             backupUsed: Object.create(null), backupPending: Object.create(null),
             backupGen: Object.create(null),
@@ -2218,7 +2337,7 @@ function servePlaylist(ledger, state, prefer, preferHint) {
     var parts = ['#EXTM3U', '#EXT-X-VERSION:' + ver,
                  TARGET_DUR_TAG + target,
                  MEDIA_SEQ_TAG + lo, LIVE_SEQ_TAG + lo];
-    var lastMap = null, used = {};
+    var lastMap = null;
     for (s = lo; s <= hi; s++) {
         e = ledger.bySeq[s];
         // Frozen on first serve: a live number the player has read must not change URL under it.
@@ -2227,7 +2346,6 @@ function servePlaylist(ledger, state, prefer, preferHint) {
             state.url[s] = src;
         }
         var src2 = state.url[s];
-        used[src2] = (used[src2] || 0) + 1;
         var mp = e.maps[src2] || null;
         if (mp && mp !== lastMap) {
             // A new init segment redefines the tracks. Announcing it inside a window declared
@@ -2267,7 +2385,7 @@ function servePlaylist(ledger, state, prefer, preferHint) {
     // On its own key, not with the PDTs: a number hinted but never published never gets one.
     for (var q in state.hint) { if (+q < lo - LEDGER_KEEP) { delete state.hint[q]; } }
     ledgerPrune(ledger, lo);
-    return { text: parts.join('\\n'), from: lo, to: hi, used: used };
+    return { text: parts.join('\\n'), from: lo, to: hi, head: state.url[hi] || null };
 }
 
 function firstKey(o) { for (var k in o) { return k; } return null; }
@@ -2513,9 +2631,20 @@ function onMediaPlaylist(url, text) {
         self.postMessage({ key: 'AdEnded', channel: stream.channel });
     } else if (stitched && !stream.adActive) {
         stream.adActive = true;
+        stream.adHead = null;
         stream.backupRecovered = 0;
         self.postMessage({ key: 'AdStarted', channel: stream.channel,
             isMidroll: text.indexOf('"MIDROLL"') >= 0 || text.indexOf('"midroll"') >= 0 });
+    }
+    if (stream.adActive) {
+        // Live only after an ad was at the head: a break is announced before its first segment.
+        var head = headIsLive(text) ? (stream.adHead ? 'live' : null) : 'ad';
+        if (head && head !== stream.adHead) {
+            if (stream.adHead) {
+                self.postMessage({ key: 'AdHeadLive', channel: stream.channel, value: head === 'live' });
+            }
+            stream.adHead = head;
+        }
     }
     if (!laneWanted(stream)) { refreshBackupSession(stream); }
 
@@ -2600,10 +2729,12 @@ function laneServe(stream, lane, text, stitched, budget) {
     // a hint main published just before the pod names a live number the pod has displaced.
     var out = servePlaylist(lane.ledger, lane.state, 'main', stitched ? 'backup' : 'main');
     if (out) {
-        if (stitched && (out.used.backup || out.used.bridge)) {
+        // Reported from the newest segment: older ones in the window describe a source that may be
+        // gone.
+        if (stitched && (out.head === 'backup' || out.head === 'bridge')) {
             self.postMessage({ key: 'AdBlocked', channel: stream.channel,
-                playerType: out.used.backup ? lane.playerType : null,
-                resolution: out.used.backup ? (lane.resolution || null) : null });
+                playerType: out.head === 'backup' ? lane.playerType : null,
+                resolution: out.head === 'backup' ? (lane.resolution || null) : null });
         }
         return Promise.resolve(out.text);
     }
@@ -2685,6 +2816,7 @@ self.addEventListener('message', function (e) {
         var left = data.value && streamsByChannel[data.value];
         if (left) {
             left.adActive = false;
+            left.adHead = null;
             left.adEndedAt = 0;
             left.lanes = {};
             for (var pt in left.backupUsed) { dropBackupSession(left, pt); }
@@ -2791,6 +2923,9 @@ installFetchHook();
                         case 'AdStarted':
                             State.counters.breaks++;
                             State.adActive = true;
+                            cancelHeadLiveWait();
+                            State.adHeadLive = false;
+                            State.exitReported = false;
                             // Baseline for the exit line below: without a reading from before
                             // the break, the one after it has nothing to be compared against.
                             State.latencyAtBreak = readLiveLatency();
@@ -2816,7 +2951,7 @@ installFetchHook();
                             logOnce('blocking', 'info', data.playerType
                                 ? 'serving a clean stream via ' + data.playerType +
                                     (data.resolution ? ' at ' + data.resolution : '')
-                                : 'no clean stream available, stripping ad segments');
+                                : 'no clean stream, bridging the break -- picture frozen');
                             updateBanner();
                             break;
                         case 'StandBackBroken':
@@ -2837,22 +2972,27 @@ installFetchHook();
                                 ', ' + data.wall + 's of wall clock)');
                             State.counters.continuityBreaks++;
                             break;
+                        case 'AdHeadLive':
+                            if (data.value) {
+                                bannerOffAfterBuffer();
+                                break;
+                            }
+                            cancelHeadLiveWait();
+                            State.adHeadLive = false;
+                            State.exitReported = false;
+                            log('info', 'another ad at the head -- banner on');
+                            updateBanner();
+                            break;
                         case 'AdEnded':
                             State.adActive = false;
+                            cancelHeadLiveWait();
+                            State.adHeadLive = false;
                             State.activeBackupPlayerType = null;
                             clearOnce('blocking');
                             clearOnce('leak');
-                            log('info', 'ad break finished -- watched at ' + describePlayback());
+                            reportBreakFinished();
                             restoreQualityAfterBreak();
                             updateBanner();
-                            if (Config.TraceContinuity) {
-                                // Read at the handover, so a latency step can be placed in the
-                                // break or in the swap.
-                                State.latencyAtHandover = readLiveLatency();
-                                Stalls.exits++;
-                                Stalls.lastExitAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-                                reportExitBuffer();
-                            }
                             // The exit touches nothing: the numbering is re-anchored before this
                             // fires, and a stuck player is caught by the recovery watchers.
                             break;
@@ -2944,6 +3084,20 @@ installFetchHook();
             Object.keys(BANNER_DEFAULTS).forEach((name) => { current[name] = Config[name]; });
             return current;
         },
+        // Turns PinHighestQuality on or off and stores it; the player reads it at its next load. No
+        // argument reads it, null restores the default.
+        quality(pin) {
+            if (pin !== undefined) {
+                if (pin !== null && typeof pin !== 'boolean') {
+                    console.log('[VAFT2] quality() takes true, false or null');
+                    return undefined;
+                }
+                Config.PinHighestQuality = pin === null ? PIN_DEFAULT : pin;
+                saveQualityPref();
+                applyQualityPreference(Config.PinHighestQuality);
+            }
+            return { PinHighestQuality: Config.PinHighestQuality };
+        },
         // Read off the object, so a new entry point cannot be added and forgotten here. Names in
         // full: a bare 'status()' is not something you can paste into a console.
         help() {
@@ -2959,6 +3113,7 @@ installFetchHook();
     // before any worker can be wrapped
     installFetchHook();
     installWorkerHook();
+    loadQualityPref();
     applyQualityPreference(Config.PinHighestQuality);
     loadBannerPrefs();
 
