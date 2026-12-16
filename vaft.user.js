@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAd (vaft)
 // @namespace    https://github.com/scamorza/TwitchAdBlock
-// @version      2.3.3
+// @version      2.3.4
 // @description  Twitch ad blocking
 // @updateURL    https://github.com/scamorza/TwitchAdBlock/raw/master/vaft.user.js
 // @downloadURL  https://github.com/scamorza/TwitchAdBlock/raw/master/vaft.user.js
@@ -1451,8 +1451,9 @@ function vaftMain(backupRequest, scriptVersion) {
         })();
     }
 
-    // A VOD ad is not stitched: the player asks the ad edge for a VAST and plays it apart. An empty
-    // VAST is the answer Twitch gives when it has nothing to sell, and the VOD starts at once.
+    // Apart from the ads stitched into the playlist (see rewriteVodToken), a VOD player asks the ad
+    // edge for a VAST and plays it apart. An empty VAST is the answer Twitch gives when it has
+    // nothing to sell, and the VOD starts at once.
     const VOD_AD_REQUEST = /^https:\/\/edge\.ads\.twitch\.tv\/[^?]*\/3p\/ads\?/;
     const EMPTY_VAST = 'data:text/xml;charset=utf-8,' + encodeURIComponent('<VAST version="3.0"/>');
 
@@ -1483,6 +1484,54 @@ function vaftMain(backupRequest, scriptVersion) {
             }
             return open.apply(this, arguments);
         };
+    }
+
+    // VOD tokens only: live tokens go through rewriteGqlBody. A VOD token asked as web carries
+    // server-side ad insertion; asked as ps4 it has none and keeps the full quality ladder.
+    const VOD_TOKEN_PLATFORM = 'ps4';
+
+    function rewriteVodToken(init, realFetch) {
+        if (!init || typeof init.body !== 'string' || !init.body.includes('isVod')) {
+            return null;
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(init.body);
+        } catch {
+            return null;
+        }
+        const operations = Array.isArray(parsed) ? parsed : [parsed];
+        let rewritten = false;
+        operations.forEach((op) => {
+            if (op?.variables?.isVod === true && op.variables.platform === 'web') {
+                op.variables.platform = VOD_TOKEN_PLATFORM;
+                rewritten = true;
+            }
+        });
+        return rewritten ? askVodToken(init, parsed, realFetch) : null;
+    }
+
+    // A refused or broken answer falls back to the player's own request.
+    function askVodToken(init, parsed, realFetch) {
+        const gql = 'https://gql.twitch.tv/gql';
+        const asIs = () => realFetch(gql, init);
+        return realFetch(gql, { ...init, body: JSON.stringify(parsed) }).then(async (response) => {
+            if (response.status === 200) {
+                const answer = await response.clone().json().catch(() => null);
+                const answers = Array.isArray(answer) ? answer : [answer];
+                if (answers.some((a) => a?.data?.videoPlaybackAccessToken?.signature)) {
+                    log('info', 'VOD token asked as ' + VOD_TOKEN_PLATFORM +
+                        ' -- no server-side ads');
+                    return response;
+                }
+            }
+            log('warn', 'VOD token refused as ' + VOD_TOKEN_PLATFORM +
+                ' -- asking as the player did');
+            return asIs();
+        }).catch((err) => {
+            log('warn', 'VOD token request failed, sending it untouched: ' + err);
+            return asIs();
+        });
     }
 
     function startOverlayAdWatch() {
@@ -1561,7 +1610,8 @@ function vaftMain(backupRequest, scriptVersion) {
                 if (url.includes('gql.twitch.tv')) {
                     captureGqlHeaders(init && init.headers ? init : input);
                     if (init && typeof init.body === 'string') {
-                        const rewritten = rewriteGqlBody(init, realFetch);
+                        const rewritten = rewriteVodToken(init, realFetch) ||
+                            rewriteGqlBody(init, realFetch);
                         if (rewritten) {
                             return rewritten;
                         }
@@ -1573,7 +1623,8 @@ function vaftMain(backupRequest, scriptVersion) {
                             // and without it fetch defaults to GET and the player's own token
                             // request fails.
                             const shim = { method: input.method, body, headers: input.headers };
-                            const rewritten = rewriteGqlBody(shim, realFetch);
+                            const rewritten = rewriteVodToken(shim, realFetch) ||
+                                rewriteGqlBody(shim, realFetch);
                             if (rewritten) {
                                 return rewritten;
                             }

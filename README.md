@@ -42,7 +42,8 @@ the length of the break and back to its quality afterwards.
 **Display ads** (pod above chat, squeezeback, pause ads) are declined through Twitch's own ad
 manager before they are requested. The mini player above chat is refused locally.
 
-**VOD ads** are answered with an empty ad response, so the video starts right away.
+**VOD ads** are blocked both ways: the VOD is requested in the form without built-in ads, and
+any ad request is answered with an empty response, so the video starts right away at full quality.
 
 The script also recovers the player when Twitch pauses or drops it after a break.
 
