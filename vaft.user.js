@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAd (vaft)
 // @namespace    https://github.com/scamorza/TwitchAdBlock
-// @version      2.3.4
+// @version      2.3.5
 // @description  Twitch ad blocking
 // @updateURL    https://github.com/scamorza/TwitchAdBlock/raw/master/vaft.user.js
 // @downloadURL  https://github.com/scamorza/TwitchAdBlock/raw/master/vaft.user.js
@@ -86,9 +86,6 @@ function vaftMain(backupRequest, scriptVersion) {
         // Always reports the page visible: stops the background downscale (720p60 -> 360p30 in ~2
         // min). Cost: a stalled sink now reaches a local pause(), which RecoverBlockedPlayback undoes.
         HideVisibility: true,
-        // One switch, two names: with document.hidden forced false a minimised window pauses with
-        // no event, so the resume pays for the line above.
-        get ResumeOnFocus() { return this.HideVisibility; },
 
         // -- quality -------------------------------------------------------------------------
         // Twitch's own 'video-quality-highest-available'. Does not stop the background downscale:
@@ -246,20 +243,15 @@ function vaftMain(backupRequest, scriptVersion) {
         define(/Firefox/.test(navigator.userAgent) ? 'mozHidden' : 'webkitHidden', false);
 
         const swallow = (e) => {
-            // We run first and see the real event before swallowing it -- the only chance to
-            // notice the window going away or coming back.
             const reallyHidden = Visibility.isReallyHidden();
-            const video = document.getElementsByTagName('video')[0];
-            if (reallyHidden) {
-                Visibility.wasPlaying = !!(video && !video.paused && !video.ended);
-            } else if (Config.ResumeOnFocus && Visibility.wasPlaying && video && video.paused && !video.ended) {
-                // With document.hidden forced false, onSinkStop reaches a local pause() in the
-                // branch that emits nothing, so RecoverBlockedPlayback never hears about it.
-                Visibility.wasPlaying = false;
-                log('debug', 'window came back with the stream paused, resuming');
+            if (!reallyHidden && Visibility.stoppedByBrowser) {
+                Visibility.stoppedByBrowser = false;
                 const found = getPlayer();
-                playPlayer(found ? found.player : video, 'window focus');
-                verifyResumed(true);
+                if (found?.video?.paused && !found.video.ended) {
+                    log('debug', 'back on a stream the browser stopped, resuming');
+                    playPlayer(found.player, 'page visible');
+                    verifyResumed(true);
+                }
             }
             // A stream opened in a background tab needs the first real visibilitychange or it never
             // starts. Unprefixed only: the aliases share this handler and its one allowance.
@@ -275,32 +267,29 @@ function vaftMain(backupRequest, scriptVersion) {
         ['visibilitychange', 'webkitvisibilitychange', 'mozvisibilitychange'].forEach((name) => {
             document.addEventListener(name, swallow, true);
         });
-        // Backstop: minimising does not reliably produce a visibilitychange on every platform.
-        window.addEventListener('focus', () => {
-            if (!Config.ResumeOnFocus) {
+        Visibility.installed = true;
+    }
+
+    // A pause that was asked for sets isPaused() before the video stops: it is left alone. Twitch
+    // resumes a stream the browser stopped while hidden, but not once the page always reads as
+    // visible, so that one is marked for the way back.
+    function installPauseWatch() {
+        document.addEventListener('pause', (e) => {
+            const found = getPlayer();
+            if (!found || e.target !== found.video) {
                 return;
             }
-            const video = document.getElementsByTagName('video')[0];
-            if (Visibility.wasPlaying && video && video.paused && !video.ended) {
-                Visibility.wasPlaying = false;
-                log('debug', 'window focused with the stream paused, resuming');
-                const found = getPlayer();
-                playPlayer(found ? found.player : video, 'window focus');
-                verifyResumed(true);
+            const asked = found.player.isPaused?.();
+            if (asked) {
+                clearTimeout(Resume.timer);
             }
-        });
-        window.addEventListener('blur', () => {
-            const video = document.getElementsByTagName('video')[0];
-            if (video && !video.paused && !video.ended) {
-                Visibility.wasPlaying = true;
-            }
-        });
-        Visibility.installed = true;
+            Visibility.stoppedByBrowser = asked === false && Visibility.isReallyHidden() && !e.target.ended;
+        }, true);
     }
 
     const Visibility = {
         installed: false,
-        wasPlaying: false,
+        stoppedByBrowser: false,
         isReallyHidden: () => false,
         allowNextVisibilityChange: false
     };
@@ -3174,6 +3163,7 @@ installFetchHook();
         Visibility.allowNextVisibilityChange = document.visibilityState === 'hidden';
     } catch {}
     installVisibilityLayer();
+    installPauseWatch();
     // At document-start: the first channel has to be recorded before any navigation can happen.
     installNavigationWatch();
     // Not in onReady: the first ad request of a session can be issued before DOMContentLoaded, and
